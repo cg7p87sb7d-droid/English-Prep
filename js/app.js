@@ -91,7 +91,7 @@ function getActiveVoice() {
   return us[0] || usVoices[0] || null;
 }
 
-function speak(text, onEnd) {
+function speakTTS(text, onEnd) {
   if (!("speechSynthesis" in window)) { if (onEnd) onEnd(); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -102,6 +102,21 @@ function speak(text, onEnd) {
   u.onend = () => { if (onEnd) onEnd(); };
   u.onerror = () => { if (onEnd) onEnd(); };
   speechSynthesis.speak(u);
+}
+
+/* Joue le MP3 pré-enregistré si disponible, sinon la voix du téléphone */
+function speak(text, onEnd, audioPath) {
+  if (audioPath) {
+    const audio = new Audio("audio/ep/" + audioPath);
+    let settled = false;
+    const fallback = () => { if (!settled) { settled = true; speakTTS(text, onEnd); } };
+    audio.onended = () => { if (!settled) { settled = true; if (onEnd) onEnd(); } };
+    audio.onerror = fallback;
+    stopSpeaking();
+    audio.play().catch(fallback);
+    return;
+  }
+  speakTTS(text, onEnd);
 }
 
 function stopSpeaking() {
@@ -206,7 +221,11 @@ function openSection(sectionId) {
     renderPassageList(sec);
     showView("passages");
   } else {
-    startQuiz(sec.questions.map(q => ({ ...q, section: sec.titre })), sec.titre, null);
+    startQuiz(sec.questions.map((q, i) => ({
+      ...q, section: sec.titre,
+      audio: sec.id + "_" + i + ".mp3",
+      audioAnswer: sec.id + "_" + i + "_a.mp3"
+    })), sec.titre, null);
   }
 }
 
@@ -222,7 +241,11 @@ function renderPassageList(sec) {
       <div class="passage-meta">${p.questions.length} questions →</div>
     `;
     card.addEventListener("click", () => {
-      startQuiz(p.questions.map(q => ({ ...q, section: "Lecture" })), "Lecture — Texte " + (i + 1), p.texte);
+      startQuiz(p.questions.map((q, qi) => ({
+        ...q, section: "Lecture",
+        audio: "reading_" + i + "_" + qi + ".mp3",
+        audioAnswer: "reading_" + i + "_" + qi + "_a.mp3"
+      })), "Lecture — Texte " + (i + 1), p.texte, i);
     });
     list.appendChild(card);
   });
@@ -238,13 +261,45 @@ let quizScore = 0;
 let quizAnswered = false;
 let quizSectionId = null;
 let currentPassageText = null;
+let currentPassageIndex = null;
 
-function startQuiz(questions, title, passageText) {
+/* Découpage identique à la génération des audios (segments < 180 car) */
+function splitTextSegments(text, maxLen) {
+  if (text.length <= maxLen) return [text];
+  const segments = [];
+  let remaining = text;
+  while (remaining.length > maxLen) {
+    let cut = remaining.lastIndexOf(". ", maxLen);
+    if (cut < maxLen * 0.5) cut = remaining.lastIndexOf(" ", maxLen);
+    if (cut < 1) cut = maxLen;
+    segments.push(remaining.slice(0, cut + 1).trim());
+    remaining = remaining.slice(cut + 1).trim();
+  }
+  if (remaining) segments.push(remaining);
+  return segments;
+}
+
+/* Écoute séquentielle des segments MP3 du texte de lecture */
+function listenPassage(pi, text) {
+  const segments = splitTextSegments(text, 180);
+  let s = 0;
+  const nextSegment = () => {
+    if (s >= segments.length) return;
+    const seg = segments[s];
+    const path = "passages_" + pi + "_" + s + ".mp3";
+    s++;
+    speak(seg, nextSegment, path);
+  };
+  nextSegment();
+}
+
+function startQuiz(questions, title, passageText, passageIndex) {
   quizQuestions = questions;
   quizIndex = 0;
   quizScore = 0;
   quizAnswered = false;
   currentPassageText = passageText;
+  currentPassageIndex = (passageIndex !== undefined) ? passageIndex : null;
   quizSectionId = SECTIONS.find(s => s.titre === title.split(" —")[0])?.id || null;
 
   document.getElementById("quiz-title").textContent = title;
@@ -253,7 +308,11 @@ function startQuiz(questions, title, passageText) {
   const pt = document.getElementById("passage-text");
   if (passageText) {
     pt.style.display = "block";
-    pt.innerHTML = `<span class="passage-label">📖 Texte de lecture</span>${passageText}`;
+    pt.innerHTML = `<span class="passage-label">📖 Texte de lecture</span>${passageText}
+      <button class="btn btn-primary" id="btn-listen-passage" style="margin-top:14px;width:auto;padding:10px 20px">🔊 ÉCOUTER LE TEXTE</button>`;
+    document.getElementById("btn-listen-passage").addEventListener("click", () => {
+      listenPassage(currentPassageIndex, passageText);
+    });
   } else {
     pt.style.display = "none";
   }
@@ -266,8 +325,16 @@ function startRandomQuiz() {
   const all = [];
   SECTIONS.forEach(sec => {
     if (sec.premium && !premium) return;
-    if (sec.questions) sec.questions.forEach(q => all.push({ ...q, section: sec.titre }));
-    if (sec.passages) sec.passages.forEach(p => p.questions.forEach(q => all.push({ ...q, section: "Lecture" })));
+    if (sec.questions) sec.questions.forEach((q, i) => all.push({
+      ...q, section: sec.titre,
+      audio: sec.id + "_" + i + ".mp3",
+      audioAnswer: sec.id + "_" + i + "_a.mp3"
+    }));
+    if (sec.passages) sec.passages.forEach((p, pi) => p.questions.forEach((q, qi) => all.push({
+      ...q, section: "Lecture",
+      audio: "reading_" + pi + "_" + qi + ".mp3",
+      audioAnswer: "reading_" + pi + "_" + qi + "_a.mp3"
+    })));
   });
   for (let i = all.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -297,7 +364,8 @@ function renderQuizQuestion() {
     <div class="quiz-options"></div>
     <div id="quiz-feedback"></div>
   `;
-  document.getElementById("quiz-speak").addEventListener("click", () => speak(q.q));
+  document.getElementById("quiz-speak").addEventListener("click", () =>
+    speak(q.q, null, q.audio ? q.audio : null));
 
   const optionsDiv = body.querySelector(".quiz-options");
   q.options.forEach((opt, i) => {
@@ -323,7 +391,7 @@ function answerQuiz(correct, btn, q) {
     if (i === q.answer) o.classList.add("correct");
   });
   if (!correct) btn.classList.add("wrong");
-  speak(q.options[q.answer]);
+  speak(q.options[q.answer], null, q.audioAnswer ? q.audioAnswer : null);
 
   const fb = document.getElementById("quiz-feedback");
   fb.innerHTML = `
@@ -367,9 +435,13 @@ function showQuizResult() {
   document.getElementById("quiz-again").addEventListener("click", () => {
     if (currentPassageText) {
       const sec = SECTIONS.find(s => s.id === "reading");
-      const idx = parseInt(document.getElementById("quiz-title").textContent.replace("Lecture — Texte ", ""), 10) - 1;
+      const idx = currentPassageIndex;
       const p = sec.passages[idx];
-      startQuiz(p.questions.map(q => ({ ...q, section: "Lecture" })), "Lecture — Texte " + (idx + 1), p.texte);
+      startQuiz(p.questions.map((q, qi) => ({
+        ...q, section: "Lecture",
+        audio: "reading_" + idx + "_" + qi + ".mp3",
+        audioAnswer: "reading_" + idx + "_" + qi + "_a.mp3"
+      })), "Lecture — Texte " + (idx + 1), p.texte, idx);
     } else if (quizSectionId) {
       openSection(quizSectionId);
     } else {
